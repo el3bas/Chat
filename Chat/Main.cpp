@@ -4,34 +4,94 @@
 #include <windows.h>
 #include <mswsock.h>
 #include <iostream>
+#include <thread>
 
 #pragma comment(lib, "Ws2_32.lib")
 #pragma comment(lib, "Mswsock.lib")
 
-struct AcceptOperation {
+enum class OperationType {
+    Accept,
+    Receive,
+	Send
+};
+struct OperationHeader {
     OVERLAPPED overlapped{};
+    OperationType type;
+};
+
+struct AcceptOperation {
+	OperationHeader base{};
     SOCKET acceptSocket = INVALID_SOCKET;
     char buffer[(sizeof(sockaddr_in) + 16) * 2]{};
 };
 struct ReceiveOperation {
-    OVERLAPPED overlapped{};
+	OperationHeader base{};
+    WSABUF bufferDescriptor{};
+    char buffer[1024]{};
+};
+struct SendOperation {
+    OperationHeader base{};
     WSABUF bufferDescriptor{};
     char buffer[1024]{};
 };
 
-int main() {
+struct ServerContext {
+    SOCKET serverSocket = INVALID_SOCKET;
+    HANDLE iocpHandle = nullptr;
+    LPFN_ACCEPTEX lpfnAcceptEx;
+};
 
-    // 1. Initialize Winsock
-    WSADATA wsaData;
+ServerContext Server{};
 
+void Worker(){
+    DWORD bytesTransferred = 0;
+    ULONG_PTR completionKey = 0;
+    OVERLAPPED* completedOverlapped = nullptr;
+
+    while (true) {
+        BOOL result = GetQueuedCompletionStatus(
+            Server.iocpHandle,
+            &bytesTransferred,
+            &completionKey,
+            &completedOverlapped,
+            INFINITE
+        );
+        if (!result) {
+            std::cout << "GetQueuedCompletionStatus failed: "
+                << GetLastError() << '\n';
+            continue;
+        }
+        OperationHeader* operationHeader =
+            reinterpret_cast<OperationHeader*>(completedOverlapped);
+        switch (operationHeader->type) {
+        case OperationType::Accept:
+            std::cout << "Accept operation completed.\n";
+            break;
+        case OperationType::Receive:
+            std::cout << "Receive operation completed.\n";
+            break;
+        case OperationType::Send:
+            std::cout << "Send operation completed.\n";
+            break;
+        default:
+            std::cout << "Unknown operation type.\n";
+            break;
+        }
+	}
+}
+
+int SetWSA() {
+    WSADATA wsaData{};
     int iResult = WSAStartup(MAKEWORD(2, 2), &wsaData);
 
     if (iResult != 0) {
         std::cout << "WSAStartup failed: " << iResult << '\n';
         return 1;
     }
+    else return 0;
+}
 
-    // 2. Resolve server address
+int LisSock() {
     addrinfo hints{};
     addrinfo* result = nullptr;
 
@@ -40,7 +100,7 @@ int main() {
     hints.ai_protocol = IPPROTO_TCP;
     hints.ai_flags = AI_PASSIVE;
 
-    iResult = getaddrinfo(nullptr, "8080", &hints, &result);
+    int iResult = getaddrinfo(nullptr, "8080", &hints, &result);
 
     if (iResult != 0) {
         std::cout << "getaddrinfo failed: " << iResult << '\n';
@@ -48,245 +108,148 @@ int main() {
         return 1;
     }
 
-    // 3. Create listening socket
-    SOCKET serverSocket = socket(
+    Server.serverSocket = socket(
         result->ai_family,
         result->ai_socktype,
         result->ai_protocol
     );
 
-    if (serverSocket == INVALID_SOCKET) {
+    if (Server.serverSocket == INVALID_SOCKET) {
         std::cout << "socket failed: " << WSAGetLastError() << '\n';
         freeaddrinfo(result);
         WSACleanup();
         return 1;
     }
 
-    // 4. Bind
-    if (bind(serverSocket, result->ai_addr,
+    if (bind(Server.serverSocket, result->ai_addr,
         static_cast<int>(result->ai_addrlen)) == SOCKET_ERROR) {
         std::cout << "bind failed: " << WSAGetLastError() << '\n';
-        closesocket(serverSocket);
         freeaddrinfo(result);
+        closesocket(Server.serverSocket);
         WSACleanup();
         return 1;
     }
 
     freeaddrinfo(result);
 
-    // 5. Listen
-    if (listen(serverSocket, SOMAXCONN) == SOCKET_ERROR) {
+    if (listen(Server.serverSocket, SOMAXCONN) == SOCKET_ERROR) {
         std::cout << "listen failed: " << WSAGetLastError() << '\n';
-        closesocket(serverSocket);
+        closesocket(Server.serverSocket);
         WSACleanup();
         return 1;
     }
+    return 0;
+}
 
-    // 6. Create IOCP
-    HANDLE hIOCP = CreateIoCompletionPort(
-        INVALID_HANDLE_VALUE,
-        nullptr,
-        0,
-        0
+int IOCP() {
+    Server.iocpHandle = CreateIoCompletionPort(
+        INVALID_HANDLE_VALUE, nullptr, 0, 0
     );
 
-    if (hIOCP == nullptr) {
+    if (!Server.iocpHandle) {
         std::cout << "IOCP creation failed: " << GetLastError() << '\n';
-        closesocket(serverSocket);
+        closesocket(Server.serverSocket);
         WSACleanup();
         return 1;
     }
 
-    // 7. Associate listening socket with IOCP
-    HANDLE hResult = CreateIoCompletionPort(
-        (HANDLE)serverSocket,
-        hIOCP,
-        (ULONG_PTR)serverSocket,
-        0
-    );
-
-    if (hResult == nullptr) {
-        std::cout << "Failed to associate server socket: "
-            << GetLastError() << '\n';
-        CloseHandle(hIOCP);
-        closesocket(serverSocket);
+    if (!CreateIoCompletionPort(
+        (HANDLE)Server.serverSocket,
+        Server.iocpHandle,
+        (ULONG_PTR)Server.serverSocket,
+        0)) {
+        std::cout << "Socket association failed: " << GetLastError() << '\n';
+        CloseHandle(Server.iocpHandle);
+        closesocket(Server.serverSocket);
         WSACleanup();
         return 1;
     }
+    return 0;
+}
 
-    std::cout << "Server listening. IOCP created successfully.\n";
-
-    // 8. Retrieve AcceptEx function pointer
-    LPFN_ACCEPTEX lpfnAcceptEx = nullptr;
+int RetAcceptEx() {
     GUID guidAcceptEx = WSAID_ACCEPTEX;
     DWORD bytesReturned = 0;
 
-    iResult = WSAIoctl(
-        serverSocket,
+    SOCKET iResult = WSAIoctl(
+        Server.serverSocket,
         SIO_GET_EXTENSION_FUNCTION_POINTER,
         &guidAcceptEx,
         sizeof(guidAcceptEx),
-        &lpfnAcceptEx,
-        sizeof(lpfnAcceptEx),
+        &Server.lpfnAcceptEx,
+        sizeof(Server.lpfnAcceptEx),
         &bytesReturned,
         nullptr,
         nullptr
     );
 
     if (iResult == SOCKET_ERROR) {
-        std::cout << "WSAIoctl failed: "
-            << WSAGetLastError() << '\n';
-        CloseHandle(hIOCP);
-        closesocket(serverSocket);
+        std::cout << "WSAIoctl failed: " << WSAGetLastError() << '\n';
+        CloseHandle(Server.iocpHandle);
+        closesocket(Server.serverSocket);
         WSACleanup();
         return 1;
     }
+    return 0;
+}
 
-    // 9. Create an accept operation
+int main() {
+    int Result = SetWSA();
+    if (Result == 1) return 1;
+
+    Result = LisSock();
+    if (Result == 1) return 1;
+
+	Result = IOCP();
+    if (Result == 1) return 1;
+
+    Result = RetAcceptEx();
+    if (Result == 1) return 1;
+
+    // Keep this operation alive while AcceptEx is pending.
     AcceptOperation operation{};
+    operation.base.type = OperationType::Accept;
 
-    operation.acceptSocket = socket(
-        AF_INET,
-        SOCK_STREAM,
-        IPPROTO_TCP
-    );
+    operation.acceptSocket = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
 
     if (operation.acceptSocket == INVALID_SOCKET) {
         std::cout << "Accept socket creation failed: "
             << WSAGetLastError() << '\n';
-        CloseHandle(hIOCP);
-        closesocket(serverSocket);
+        CloseHandle(Server.iocpHandle);
+        closesocket(Server.serverSocket);
         WSACleanup();
         return 1;
     }
 
-    // 10. Submit asynchronous accept
     DWORD bytesReceived = 0;
 
-    BOOL accepted = lpfnAcceptEx(
-        serverSocket,
+    BOOL accepted = Server.lpfnAcceptEx(
+        Server.serverSocket,
         operation.acceptSocket,
         operation.buffer,
         0,
         sizeof(sockaddr_in) + 16,
         sizeof(sockaddr_in) + 16,
         &bytesReceived,
-        &operation.overlapped
+        &operation.base.overlapped
     );
 
-    if (!accepted) {
-        int error = WSAGetLastError();
-
-        if (error != ERROR_IO_PENDING) {
-            std::cout << "AcceptEx submission failed: "
-                << error << '\n';
-
-            closesocket(operation.acceptSocket);
-            CloseHandle(hIOCP);
-            closesocket(serverSocket);
-            WSACleanup();
-            return 1;
-        }
-    }
-
-    std::cout << "AcceptEx submitted successfully.\n";
-
-    DWORD bytesTransferred = 0;
-    ULONG_PTR completionKey = 0;
-    OVERLAPPED* completedOverlapped = nullptr;
-
-     GetQueuedCompletionStatus(
-        hIOCP,
-        &bytesTransferred,
-        &completionKey,
-        &completedOverlapped,
-        INFINITE
-    );
-
-    AcceptOperation* completedOperation =
-        CONTAINING_RECORD(
-            completedOverlapped,
-            AcceptOperation,
-            overlapped
-        );
-    if (!result) {
-        std::cout << "GetQueuedCompletionStatus failed: "
-            << GetLastError() << '\n';
-        closesocket(completedOperation->acceptSocket);
-        CloseHandle(hIOCP);
-        closesocket(serverSocket);
+    if (!accepted && WSAGetLastError() != ERROR_IO_PENDING) {
+        std::cout << "AcceptEx submission failed: "
+            << WSAGetLastError() << '\n';
+        closesocket(operation.acceptSocket);
+        CloseHandle(Server.iocpHandle);
+        closesocket(Server.serverSocket);
         WSACleanup();
         return 1;
     }
-    setsockopt(
-        completedOperation->acceptSocket,
-        SOL_SOCKET,
-        SO_UPDATE_ACCEPT_CONTEXT,
-        (char*)&serverSocket,
-        sizeof(serverSocket)
-    );
-    hResult = CreateIoCompletionPort(
-        (HANDLE)completedOperation->acceptSocket,
-        hIOCP,
-        (ULONG_PTR)completedOperation->acceptSocket,
-        0
-    );
-    if (hResult == nullptr) {
-        std::cout << "Failed to associate accepted socket: "
-            << GetLastError() << '\n';
-        closesocket(completedOperation->acceptSocket);
-        CloseHandle(hIOCP);
-        closesocket(serverSocket);
-        WSACleanup();
-        return 1;
-	}
-    ReceiveOperation receiveOperation{};
-    receiveOperation.bufferDescriptor.len =
-        sizeof(receiveOperation.buffer);
 
-    receiveOperation.bufferDescriptor.buf =
-        receiveOperation.buffer;
+    std::cout << "AcceptEx submitted. Waiting for client...\n";
 
-    DWORD flags = 0;
-    DWORD receivedBytes = 0;
+    std::thread worker(Worker);
+    worker.join();
 
-    int recvResult = WSARecv(
-        completedOperation->acceptSocket,
-        &receiveOperation.bufferDescriptor,
-        1,
-        &receivedBytes,
-        &flags,
-        &receiveOperation.overlapped,
-        nullptr
-    );
-
-    GetQueuedCompletionStatus(
-        hIOCP,
-        &bytesTransferred,
-        &completionKey,
-        &completedOverlapped,
-        INFINITE
-	);
-
-    ReceiveOperation* completedReceive =
-        CONTAINING_RECORD(
-            completedOverlapped,
-            ReceiveOperation,
-            overlapped
-        );
-    std::cout << "Received data: "
-        << std::string(completedReceive->buffer, bytesTransferred)
-		<< '\n';
-    // IMPORTANT:
-    // Do not destroy operation or close its sockets while
-    // the asynchronous operation is still pending.
-    //
-    // Next: retrieve the completion using
-    // GetQueuedCompletionStatus.
-
-    // Temporary: no cleanup here because the operation
-    // has not yet been collected and handled.
-	std::cin.get();
+    std::cin.get();
 
     return 0;
 }
