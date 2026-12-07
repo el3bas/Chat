@@ -1,47 +1,15 @@
-
+#pragma once
 #include <winsock2.h>
 #include <ws2tcpip.h>
 #include <windows.h>
 #include <mswsock.h>
 #include <iostream>
 #include <thread>
+#include <vector>
+#include "struct.cpp"
 
 #pragma comment(lib, "Ws2_32.lib")
 #pragma comment(lib, "Mswsock.lib")
-
-enum class OperationType {
-    Accept,
-    Receive,
-	Send
-};
-struct OperationHeader {
-    OVERLAPPED overlapped{};
-    OperationType type;
-};
-
-struct AcceptOperation {
-	OperationHeader base{};
-    SOCKET acceptSocket = INVALID_SOCKET;
-    char buffer[(sizeof(sockaddr_in) + 16) * 2]{};
-};
-struct ReceiveOperation {
-	OperationHeader base{};
-    WSABUF bufferDescriptor{};
-    char buffer[1024]{};
-};
-struct SendOperation {
-    OperationHeader base{};
-    WSABUF bufferDescriptor{};
-    char buffer[1024]{};
-};
-
-struct ServerContext {
-    SOCKET serverSocket = INVALID_SOCKET;
-    HANDLE iocpHandle = nullptr;
-    LPFN_ACCEPTEX lpfnAcceptEx;
-};
-
-ServerContext Server{};
 
 void Worker(){
     DWORD bytesTransferred = 0;
@@ -193,61 +161,30 @@ int RetAcceptEx() {
     return 0;
 }
 
-int main() {
+int start() {
     int Result = SetWSA();
     if (Result == 1) return 1;
 
     Result = LisSock();
     if (Result == 1) return 1;
 
-	Result = IOCP();
+    Result = IOCP();
     if (Result == 1) return 1;
 
     Result = RetAcceptEx();
     if (Result == 1) return 1;
 
-    // Keep this operation alive while AcceptEx is pending.
-    AcceptOperation operation{};
-    operation.base.type = OperationType::Accept;
+    return 0;
+}
 
-    operation.acceptSocket = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
+int main() {  
+    if (start()) return 1;
 
-    if (operation.acceptSocket == INVALID_SOCKET) {
-        std::cout << "Accept socket creation failed: "
-            << WSAGetLastError() << '\n';
-        CloseHandle(Server.iocpHandle);
-        closesocket(Server.serverSocket);
-        WSACleanup();
-        return 1;
+    AcceptSlotPool acceptpool;
+    for (int i = 0; i < 20; i++) {
+        acceptpool.Acquire();
     }
 
-    DWORD bytesReceived = 0;
-
-    BOOL accepted = Server.lpfnAcceptEx(
-        Server.serverSocket,
-        operation.acceptSocket,
-        operation.buffer,
-        0,
-        sizeof(sockaddr_in) + 16,
-        sizeof(sockaddr_in) + 16,
-        &bytesReceived,
-        &operation.base.overlapped
-    );
-
-    if (!accepted && WSAGetLastError() != ERROR_IO_PENDING) {
-        std::cout << "AcceptEx submission failed: "
-            << WSAGetLastError() << '\n';
-        closesocket(operation.acceptSocket);
-        CloseHandle(Server.iocpHandle);
-        closesocket(Server.serverSocket);
-        WSACleanup();
-        return 1;
-    }
-
-    std::cout << "AcceptEx submitted. Waiting for client...\n";
-
-    std::thread worker(Worker);
-    worker.join();
 
     std::cin.get();
 
