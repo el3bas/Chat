@@ -1,15 +1,8 @@
-#include "struct.cpp"
-
-void RecvThread(SOCKET ConnectSocket) {
-	char buffer[1024];
-	while (true) {
-		int received = Recv(ConnectSocket, buffer, sizeof(buffer));
-		if (received <= 0) {
-			break;
-		}
-		std::cout << "Received message from server: " << std::string(buffer, received) << std::endl;
-	}
-}
+#include <winsock2.h>
+#include <ws2tcpip.h>
+#include <windows.h>
+#include <mswsock.h>
+#include <iostream>
 
 int main() {
 	// Initialize Winsock
@@ -26,7 +19,7 @@ int main() {
 	struct addrinfo* result = NULL, hints;
 
 	ZeroMemory(&hints, sizeof(hints));
-	hints.ai_family = AF_UNSPEC;
+	hints.ai_family = AF_INET;
 	hints.ai_socktype = SOCK_STREAM;
 	hints.ai_protocol = IPPROTO_TCP;
 
@@ -60,13 +53,9 @@ int main() {
 		std::cout << "Connected to server successfully." << std::endl;
 	}
 
-	std::thread(RecvThread, ConnectSocket).detach();
+	send(ConnectSocket, "Hello from client!", 19, 0);
 
-	while (true) {
-		std::string buffer;
-		std::getline(std::cin, buffer);
-		send(ConnectSocket, buffer.c_str(), buffer.size(), 0);
-	}
+	std::cin.get();
 
 	closesocket(ConnectSocket);
 	WSACleanup();
