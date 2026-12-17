@@ -3,6 +3,7 @@
 #include <windows.h>
 #include <mswsock.h>
 #include <iostream>
+#include <string>
 
 int main() {
 	// Initialize Winsock
@@ -52,11 +53,24 @@ int main() {
 	else {
 		std::cout << "Connected to server successfully." << std::endl;
 	}
+	std::string message;
 
-	send(ConnectSocket, "Hello from client!", 19, 0);
+	while (true) {
+		std::cout << "Enter message to send (or 'exit' to quit): ";
+		std::getline(std::cin, message);
+		if (message == "exit") {
+			break;
+		}
+		uint32_t messageLength = htonl(
+			static_cast<uint32_t>(message.size())
+		);
 
-	std::cin.get();
-
+		send(ConnectSocket,
+			reinterpret_cast<const char*>(&messageLength),
+			sizeof(messageLength), 0);
+		send(ConnectSocket, message.data(),
+			static_cast<int>(message.size()), 0);
+	}
 	closesocket(ConnectSocket);
 	WSACleanup();
 	return 0;

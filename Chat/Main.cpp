@@ -1,17 +1,16 @@
+
 #pragma once
-#include <winsock2.h>
-#include <ws2tcpip.h>
-#include <windows.h>
-#include <mswsock.h>
-#include <iostream>
-#include <thread>
-#include <vector>
-#include "struct.cpp"
+
+#include "funcs.h"
 
 #pragma comment(lib, "Ws2_32.lib")
 #pragma comment(lib, "Mswsock.lib")
 
-void Worker(){
+void Worker(
+    AcceptSlotPool& acceptPool,
+    ReceiveSlotPool& receivePool,
+    SendSlotPool& sendPool
+) {
     DWORD bytesTransferred = 0;
     ULONG_PTR completionKey = 0;
     OVERLAPPED* completedOverlapped = nullptr;
@@ -24,28 +23,36 @@ void Worker(){
             &completedOverlapped,
             INFINITE
         );
+
         if (!result) {
             std::cout << "GetQueuedCompletionStatus failed: "
                 << GetLastError() << '\n';
-            continue;
+            
         }
+
         OperationHeader* operationHeader =
             reinterpret_cast<OperationHeader*>(completedOverlapped);
+
         switch (operationHeader->type) {
         case OperationType::Accept:
-            std::cout << "Accept operation completed.\n";
+            OnAccept(&operationHeader->overlapped, acceptPool, receivePool, result);
+			std::cout << "Accept operation completed.\n";
             break;
+
         case OperationType::Receive:
+            OnReceive(&operationHeader->overlapped, bytesTransferred, receivePool, result);
             std::cout << "Receive operation completed.\n";
             break;
+
         case OperationType::Send:
             std::cout << "Send operation completed.\n";
             break;
+
         default:
             std::cout << "Unknown operation type.\n";
             break;
         }
-	}
+    }
 }
 
 int SetWSA() {
@@ -56,7 +63,8 @@ int SetWSA() {
         std::cout << "WSAStartup failed: " << iResult << '\n';
         return 1;
     }
-    else return 0;
+
+    return 0;
 }
 
 int LisSock() {
@@ -89,8 +97,11 @@ int LisSock() {
         return 1;
     }
 
-    if (bind(Server.serverSocket, result->ai_addr,
-        static_cast<int>(result->ai_addrlen)) == SOCKET_ERROR) {
+    if (bind(
+        Server.serverSocket,
+        result->ai_addr,
+        static_cast<int>(result->ai_addrlen)
+    ) == SOCKET_ERROR) {
         std::cout << "bind failed: " << WSAGetLastError() << '\n';
         freeaddrinfo(result);
         closesocket(Server.serverSocket);
@@ -106,6 +117,7 @@ int LisSock() {
         WSACleanup();
         return 1;
     }
+
     return 0;
 }
 
@@ -125,13 +137,15 @@ int IOCP() {
         (HANDLE)Server.serverSocket,
         Server.iocpHandle,
         (ULONG_PTR)Server.serverSocket,
-        0)) {
+        0
+    )) {
         std::cout << "Socket association failed: " << GetLastError() << '\n';
         CloseHandle(Server.iocpHandle);
         closesocket(Server.serverSocket);
         WSACleanup();
         return 1;
     }
+
     return 0;
 }
 
@@ -139,7 +153,7 @@ int RetAcceptEx() {
     GUID guidAcceptEx = WSAID_ACCEPTEX;
     DWORD bytesReturned = 0;
 
-    SOCKET iResult = WSAIoctl(
+    int iResult = WSAIoctl(
         Server.serverSocket,
         SIO_GET_EXTENSION_FUNCTION_POINTER,
         &guidAcceptEx,
@@ -158,6 +172,7 @@ int RetAcceptEx() {
         WSACleanup();
         return 1;
     }
+
     return 0;
 }
 
@@ -177,16 +192,30 @@ int start() {
     return 0;
 }
 
-int main() {  
+int main() {
     if (start()) return 1;
 
     AcceptSlotPool acceptpool;
-    for (int i = 0; i < 20; i++) {
-        acceptpool.Acquire();
+    ReceiveSlotPool receivepool;
+    SendSlotPool sendpool;
+
+    PostAccept(acceptpool);
+
+    std::vector<std::thread> workers;
+
+    for (int i = 0; i < 8; ++i) {
+        workers.emplace_back(
+            Worker,
+            std::ref(acceptpool),
+            std::ref(receivepool),
+            std::ref(sendpool)
+        );
     }
 
+    for (auto& worker : workers) {
+        worker.join();
+    }
 
-    std::cin.get();
 
     return 0;
 }
