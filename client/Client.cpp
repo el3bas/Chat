@@ -1,77 +1,110 @@
 #include <winsock2.h>
 #include <ws2tcpip.h>
 #include <windows.h>
-#include <mswsock.h>
 #include <iostream>
 #include <string>
+#include <thread>
+#include <vector>
+#include <cstring>
+
+#pragma comment(lib, "Ws2_32.lib")
+
+namespace {
+
+    void recv_worker(SOCKET s) {
+        std::vector<char> rx;
+        char tmp[1024];
+
+        for (;;) {
+            int n = recv(s, tmp, sizeof(tmp), 0);
+            if (n <= 0) break;
+
+            rx.insert(rx.end(), tmp, tmp + n);
+
+            while (rx.size() >= sizeof(uint32_t)) {
+                uint32_t net_len = 0;
+                std::memcpy(&net_len, rx.data(), sizeof(uint32_t));
+                uint32_t len = ntohl(net_len);
+
+                size_t frame_sz = sizeof(uint32_t) + len;
+                if (rx.size() < frame_sz) break;
+
+                std::string msg(rx.data() + sizeof(uint32_t), len);
+                rx.erase(rx.begin(), rx.begin() + frame_sz);
+
+                std::cout << "\n[RECEIVED] " << msg << "\n> " << std::flush;
+            }
+        }
+
+        std::cout << "\n[Receiver] connection closed.\n";
+    }
+
+    bool send_all(SOCKET s, const char* data, size_t len) {
+        size_t sent = 0;
+        while (sent < len) {
+            int chunk = send(s, data + sent, static_cast<int>(len - sent), 0);
+            if (chunk <= 0) return false;
+            sent += static_cast<size_t>(chunk);
+        }
+        return true;
+    }
+
+} // namespace
 
 int main() {
-	// Initialize Winsock
-	WSADATA wsaData;
-	int iResult = WSAStartup(MAKEWORD(2, 2), &wsaData);
-	if (iResult != 0) {
-		std::cout << "WSAStartup failed: " << iResult << std::endl;
-		return 1;
-	}
-	else {
-		std::cout << "Winsock initialized successfully." << std::endl;
-	}
+    WSADATA wsa{};
+    if (WSAStartup(MAKEWORD(2, 2), &wsa) != 0) {
+        std::cout << "WSAStartup failed\n";
+        return 1;
+    }
 
-	struct addrinfo* result = NULL, hints;
+    addrinfo hints{};
+    hints.ai_family = AF_INET;
+    hints.ai_socktype = SOCK_STREAM;
+    hints.ai_protocol = IPPROTO_TCP;
 
-	ZeroMemory(&hints, sizeof(hints));
-	hints.ai_family = AF_INET;
-	hints.ai_socktype = SOCK_STREAM;
-	hints.ai_protocol = IPPROTO_TCP;
+    addrinfo* addr = nullptr;
+    if (getaddrinfo("localhost", "8080", &hints, &addr) != 0) {
+        std::cout << "getaddrinfo failed\n";
+        WSACleanup();
+        return 1;
+    }
 
-	iResult = getaddrinfo("localhost", "8080", &hints, &result);
-	if (iResult != 0) {
-		std::cout << "getaddrinfo failed: " << iResult << std::endl;
-		WSACleanup();
-		return 1;
-	}
-	else {
-		std::cout << "Address info retrieved successfully." << std::endl;
-	}
+    SOCKET sock = socket(addr->ai_family, addr->ai_socktype, addr->ai_protocol);
+    if (sock == INVALID_SOCKET) {
+        std::cout << "socket failed\n";
+        freeaddrinfo(addr);
+        WSACleanup();
+        return 1;
+    }
 
-	SOCKET ConnectSocket = socket(result->ai_family, result->ai_socktype, result->ai_protocol);
-	if (ConnectSocket == INVALID_SOCKET) {
-		std::cout << "socket failed: " << WSAGetLastError() << std::endl;
-		freeaddrinfo(result);
-		WSACleanup();
-		return 1;
-	}
-	else {
-		std::cout << "Socket created successfully." << std::endl;
-	}
-	if (connect(ConnectSocket, result->ai_addr, (int)result->ai_addrlen) == SOCKET_ERROR) {
-		std::cout << "connect failed: " << WSAGetLastError() << std::endl;
-		closesocket(ConnectSocket);
-		WSACleanup();
-		return 1;
-	}
-	else {
-		std::cout << "Connected to server successfully." << std::endl;
-	}
-	std::string message;
+    if (connect(sock, addr->ai_addr, static_cast<int>(addr->ai_addrlen)) == SOCKET_ERROR) {
+        std::cout << "connect failed\n";
+        closesocket(sock);
+        freeaddrinfo(addr);
+        WSACleanup();
+        return 1;
+    }
+    freeaddrinfo(addr);
 
-	while (true) {
-		std::cout << "Enter message to send (or 'exit' to quit): ";
-		std::getline(std::cin, message);
-		if (message == "exit") {
-			break;
-		}
-		uint32_t messageLength = htonl(
-			static_cast<uint32_t>(message.size())
-		);
+    std::cout << "Connected. Type messages (or 'exit' to quit).\n";
 
-		send(ConnectSocket,
-			reinterpret_cast<const char*>(&messageLength),
-			sizeof(messageLength), 0);
-		send(ConnectSocket, message.data(),
-			static_cast<int>(message.size()), 0);
-	}
-	closesocket(ConnectSocket);
-	WSACleanup();
-	return 0;
+    std::thread rx_thread(recv_worker, sock);
+
+    std::string line;
+    for (;;) {
+        std::cout << "> " << std::flush;
+        if (!std::getline(std::cin, line)) break;
+        if (line == "exit") break;
+
+        uint32_t net_len = htonl(static_cast<uint32_t>(line.size()));
+        if (!send_all(sock, reinterpret_cast<const char*>(&net_len), sizeof(net_len))) break;
+        if (!line.empty() && !send_all(sock, line.data(), line.size())) break;
+    }
+
+    shutdown(sock, SD_BOTH);
+    closesocket(sock);
+    rx_thread.join();
+    WSACleanup();
+    return 0;
 }

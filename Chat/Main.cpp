@@ -1,4 +1,3 @@
-
 #pragma once
 
 #include "funcs.h"
@@ -6,216 +5,173 @@
 #pragma comment(lib, "Ws2_32.lib")
 #pragma comment(lib, "Mswsock.lib")
 
-void Worker(
-    AcceptSlotPool& acceptPool,
-    ReceiveSlotPool& receivePool,
-    SendSlotPool& sendPool
-) {
-    DWORD bytesTransferred = 0;
-    ULONG_PTR completionKey = 0;
-    OVERLAPPED* completedOverlapped = nullptr;
+void worker_loop(AcceptSlotPool& accept_pool, ReceiveSlotPool& recv_pool, SendSlotPool& send_pool) {
+    DWORD bytes = 0;
+    ULONG_PTR key = 0;
+    OVERLAPPED* ov = nullptr;
 
-    while (true) {
-        BOOL result = GetQueuedCompletionStatus(
+    for (;;) {
+        BOOL ok = GetQueuedCompletionStatus(Server.iocpHandle, &bytes, &key, &ov, INFINITE);
+
+        if (!ok) {
+            DWORD err = GetLastError();
+            if (err != ERROR_NETNAME_DELETED && err != ERROR_OPERATION_ABORTED) {
+                std::cout << "gqcs err: " << err << '\n';
+            }
+            if (!ov) continue;
+        }
+
+        auto* hdr = reinterpret_cast<OperationHeader*>(ov);
+
+        switch (hdr->type) {
+        case OperationType::Accept:
+            OnAccept(&hdr->overlapped, accept_pool, recv_pool, ok != FALSE);
+            break;
+        case OperationType::Receive:
+            OnReceive(&hdr->overlapped, bytes, recv_pool, send_pool, ok != FALSE);
+            break;
+        case OperationType::Send:
+            OnSend(&hdr->overlapped, bytes, send_pool, ok != FALSE);
+            break;
+        default:
+            std::cout << "bad op type\n";
+            break;
+        }
+    }
+}
+
+namespace {
+
+    int init_wsa() {
+        WSADATA wsa{};
+        int rc = WSAStartup(MAKEWORD(2, 2), &wsa);
+        if (rc != 0) {
+            std::cout << "WSAStartup: " << rc << '\n';
+            return 1;
+        }
+        return 0;
+    }
+
+    int bind_listen() {
+        addrinfo hints{};
+        hints.ai_family = AF_INET;
+        hints.ai_socktype = SOCK_STREAM;
+        hints.ai_protocol = IPPROTO_TCP;
+        hints.ai_flags = AI_PASSIVE;
+
+        addrinfo* res = nullptr;
+        int rc = getaddrinfo(nullptr, "8080", &hints, &res);
+        if (rc != 0) {
+            std::cout << "getaddrinfo: " << rc << '\n';
+            WSACleanup();
+            return 1;
+        }
+
+        Server.serverSocket = socket(res->ai_family, res->ai_socktype, res->ai_protocol);
+        if (Server.serverSocket == INVALID_SOCKET) {
+            std::cout << "socket: " << WSAGetLastError() << '\n';
+            freeaddrinfo(res);
+            WSACleanup();
+            return 1;
+        }
+
+        BOOL reuse = TRUE;
+        setsockopt(Server.serverSocket, SOL_SOCKET, SO_REUSEADDR, reinterpret_cast<const char*>(&reuse), sizeof(reuse));
+
+        if (bind(Server.serverSocket, res->ai_addr, static_cast<int>(res->ai_addrlen)) == SOCKET_ERROR) {
+            std::cout << "bind: " << WSAGetLastError() << '\n';
+            freeaddrinfo(res);
+            closesocket(Server.serverSocket);
+            WSACleanup();
+            return 1;
+        }
+        freeaddrinfo(res);
+
+        if (listen(Server.serverSocket, SOMAXCONN) == SOCKET_ERROR) {
+            std::cout << "listen: " << WSAGetLastError() << '\n';
+            closesocket(Server.serverSocket);
+            WSACleanup();
+            return 1;
+        }
+
+        return 0;
+    }
+
+    int setup_iocp() {
+        Server.iocpHandle = CreateIoCompletionPort(INVALID_HANDLE_VALUE, nullptr, 0, 0);
+        if (!Server.iocpHandle) {
+            std::cout << "CreateIoCompletionPort: " << GetLastError() << '\n';
+            closesocket(Server.serverSocket);
+            WSACleanup();
+            return 1;
+        }
+
+        if (!CreateIoCompletionPort(reinterpret_cast<HANDLE>(Server.serverSocket),
             Server.iocpHandle,
-            &bytesTransferred,
-            &completionKey,
-            &completedOverlapped,
-            INFINITE
+            static_cast<ULONG_PTR>(Server.serverSocket), 0)) {
+            std::cout << "iocp attach: " << GetLastError() << '\n';
+            CloseHandle(Server.iocpHandle);
+            closesocket(Server.serverSocket);
+            WSACleanup();
+            return 1;
+        }
+
+        return 0;
+    }
+
+    int load_acceptex() {
+        GUID guid = WSAID_ACCEPTEX;
+        DWORD out_bytes = 0;
+
+        int rc = WSAIoctl(
+            Server.serverSocket,
+            SIO_GET_EXTENSION_FUNCTION_POINTER,
+            &guid, sizeof(guid),
+            &Server.lpfnAcceptEx, sizeof(Server.lpfnAcceptEx),
+            &out_bytes, nullptr, nullptr
         );
 
-        if (!result) {
-            std::cout << "GetQueuedCompletionStatus failed: "
-                << GetLastError() << '\n';
-            
+        if (rc == SOCKET_ERROR) {
+            std::cout << "WSAIoctl AcceptEx: " << WSAGetLastError() << '\n';
+            CloseHandle(Server.iocpHandle);
+            closesocket(Server.serverSocket);
+            WSACleanup();
+            return 1;
         }
 
-        OperationHeader* operationHeader =
-            reinterpret_cast<OperationHeader*>(completedOverlapped);
-
-        switch (operationHeader->type) {
-        case OperationType::Accept:
-            OnAccept(&operationHeader->overlapped, acceptPool, receivePool, result);
-			std::cout << "Accept operation completed.\n";
-            break;
-
-        case OperationType::Receive:
-            OnReceive(&operationHeader->overlapped, bytesTransferred, receivePool, result);
-            std::cout << "Receive operation completed.\n";
-            break;
-
-        case OperationType::Send:
-            std::cout << "Send operation completed.\n";
-            break;
-
-        default:
-            std::cout << "Unknown operation type.\n";
-            break;
-        }
-    }
-}
-
-int SetWSA() {
-    WSADATA wsaData{};
-    int iResult = WSAStartup(MAKEWORD(2, 2), &wsaData);
-
-    if (iResult != 0) {
-        std::cout << "WSAStartup failed: " << iResult << '\n';
-        return 1;
+        return 0;
     }
 
-    return 0;
-}
-
-int LisSock() {
-    addrinfo hints{};
-    addrinfo* result = nullptr;
-
-    hints.ai_family = AF_INET;
-    hints.ai_socktype = SOCK_STREAM;
-    hints.ai_protocol = IPPROTO_TCP;
-    hints.ai_flags = AI_PASSIVE;
-
-    int iResult = getaddrinfo(nullptr, "8080", &hints, &result);
-
-    if (iResult != 0) {
-        std::cout << "getaddrinfo failed: " << iResult << '\n';
-        WSACleanup();
-        return 1;
+    int boot_server() {
+        if (init_wsa()) return 1;
+        if (bind_listen()) return 1;
+        if (setup_iocp()) return 1;
+        if (load_acceptex()) return 1;
+        return 0;
     }
 
-    Server.serverSocket = socket(
-        result->ai_family,
-        result->ai_socktype,
-        result->ai_protocol
-    );
-
-    if (Server.serverSocket == INVALID_SOCKET) {
-        std::cout << "socket failed: " << WSAGetLastError() << '\n';
-        freeaddrinfo(result);
-        WSACleanup();
-        return 1;
-    }
-
-    if (bind(
-        Server.serverSocket,
-        result->ai_addr,
-        static_cast<int>(result->ai_addrlen)
-    ) == SOCKET_ERROR) {
-        std::cout << "bind failed: " << WSAGetLastError() << '\n';
-        freeaddrinfo(result);
-        closesocket(Server.serverSocket);
-        WSACleanup();
-        return 1;
-    }
-
-    freeaddrinfo(result);
-
-    if (listen(Server.serverSocket, SOMAXCONN) == SOCKET_ERROR) {
-        std::cout << "listen failed: " << WSAGetLastError() << '\n';
-        closesocket(Server.serverSocket);
-        WSACleanup();
-        return 1;
-    }
-
-    return 0;
-}
-
-int IOCP() {
-    Server.iocpHandle = CreateIoCompletionPort(
-        INVALID_HANDLE_VALUE, nullptr, 0, 0
-    );
-
-    if (!Server.iocpHandle) {
-        std::cout << "IOCP creation failed: " << GetLastError() << '\n';
-        closesocket(Server.serverSocket);
-        WSACleanup();
-        return 1;
-    }
-
-    if (!CreateIoCompletionPort(
-        (HANDLE)Server.serverSocket,
-        Server.iocpHandle,
-        (ULONG_PTR)Server.serverSocket,
-        0
-    )) {
-        std::cout << "Socket association failed: " << GetLastError() << '\n';
-        CloseHandle(Server.iocpHandle);
-        closesocket(Server.serverSocket);
-        WSACleanup();
-        return 1;
-    }
-
-    return 0;
-}
-
-int RetAcceptEx() {
-    GUID guidAcceptEx = WSAID_ACCEPTEX;
-    DWORD bytesReturned = 0;
-
-    int iResult = WSAIoctl(
-        Server.serverSocket,
-        SIO_GET_EXTENSION_FUNCTION_POINTER,
-        &guidAcceptEx,
-        sizeof(guidAcceptEx),
-        &Server.lpfnAcceptEx,
-        sizeof(Server.lpfnAcceptEx),
-        &bytesReturned,
-        nullptr,
-        nullptr
-    );
-
-    if (iResult == SOCKET_ERROR) {
-        std::cout << "WSAIoctl failed: " << WSAGetLastError() << '\n';
-        CloseHandle(Server.iocpHandle);
-        closesocket(Server.serverSocket);
-        WSACleanup();
-        return 1;
-    }
-
-    return 0;
-}
-
-int start() {
-    int Result = SetWSA();
-    if (Result == 1) return 1;
-
-    Result = LisSock();
-    if (Result == 1) return 1;
-
-    Result = IOCP();
-    if (Result == 1) return 1;
-
-    Result = RetAcceptEx();
-    if (Result == 1) return 1;
-
-    return 0;
-}
+} // namespace
 
 int main() {
-    if (start()) return 1;
+    if (boot_server()) return 1;
 
-    AcceptSlotPool acceptpool;
-    ReceiveSlotPool receivepool;
-    SendSlotPool sendpool;
+    AcceptSlotPool accept_pool;
+    ReceiveSlotPool recv_pool;
+    SendSlotPool send_pool;
 
-    PostAccept(acceptpool);
+    for (int i = 0; i < 4; ++i) {
+        PostAccept(accept_pool);
+    }
 
-    std::vector<std::thread> workers;
-
+    std::vector<std::thread> pool;
+    pool.reserve(8);
     for (int i = 0; i < 8; ++i) {
-        workers.emplace_back(
-            Worker,
-            std::ref(acceptpool),
-            std::ref(receivepool),
-            std::ref(sendpool)
-        );
+        pool.emplace_back(worker_loop, std::ref(accept_pool), std::ref(recv_pool), std::ref(send_pool));
     }
 
-    for (auto& worker : workers) {
-        worker.join();
+    for (auto& t : pool) {
+        t.join();
     }
-
 
     return 0;
 }

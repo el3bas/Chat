@@ -1,8 +1,5 @@
 #pragma once
 
-
-#pragma once
-
 #include <winsock2.h>
 #include <ws2tcpip.h>
 #include <windows.h>
@@ -10,6 +7,8 @@
 #include <iostream>
 #include <thread>
 #include <vector>
+#include <deque>
+#include <string>
 #include <mutex>
 
 struct Room {
@@ -23,6 +22,10 @@ struct Client {
     Room* room = nullptr;
 
     std::vector<char> incoming;
+
+    std::deque<std::vector<char>> outgoing;
+    size_t currentSendOffset = 0;
+    bool sendInFlight = false;
 
     bool connected = false;
     size_t outstandingOperations = 0;
@@ -49,13 +52,14 @@ struct ReceiveOperation {
     OperationHeader base{};
     WSABUF bufferDescriptor{};
     char buffer[1024]{};
-    size_t clientID;
+    size_t clientID = 0;
 };
 
 struct SendOperation {
     OperationHeader base{};
     WSABUF bufferDescriptor{};
     char buffer[1024]{};
+    size_t clientID = 0;
 };
 
 struct ServerContext {
@@ -66,158 +70,66 @@ struct ServerContext {
 
 extern ServerContext Server;
 
-struct AcceptSlot {
-    AcceptOperation operation{};
-    AcceptSlot* next = nullptr;
-};
+template <typename OpT>
+class FixedSlotPool {
+public:
+    struct Node {
+        OpT operation{};
+        Node* next = nullptr;
+    };
 
-class AcceptSlotPool {
 private:
-    std::vector<AcceptSlot*> blocks;
-    AcceptSlot* freeHead = nullptr;
-    static constexpr int CHUNK_SIZE = 10;
-    std::mutex PoolKey;
+    std::vector<Node*> blocks_;
+    Node* free_head_ = nullptr;
+    static constexpr size_t kChunkSize = 10;
+    std::mutex mtx_;
 
-    void AddChunk() {
-        AcceptSlot* newChunk = new AcceptSlot[CHUNK_SIZE];
-        blocks.push_back(newChunk);
-
-        for (int i = 0; i < CHUNK_SIZE; ++i) {
-            newChunk[i].next = freeHead;
-            freeHead = &newChunk[i];
+    void grow() {
+        auto* chunk = new Node[kChunkSize];
+        blocks_.push_back(chunk);
+        for (size_t i = 0; i < kChunkSize; ++i) {
+            chunk[i].next = free_head_;
+            free_head_ = &chunk[i];
         }
     }
 
 public:
-    AcceptSlotPool() { AddChunk(); }
-
-    AcceptSlot* Acquire() {
-        std::lock_guard<std::mutex> lock(PoolKey);
-
-        if (!freeHead) AddChunk();
-
-        AcceptSlot* slot = freeHead;
-        freeHead = freeHead->next;
-        slot->next = nullptr;
-
-        return slot;
+    FixedSlotPool() {
+        grow();
     }
 
-    void Release(AcceptSlot* slot) {
-        std::lock_guard<std::mutex> lock(PoolKey);
-        slot->next = freeHead;
-        freeHead = slot;
-    }
-
-    ~AcceptSlotPool() {
-        for (AcceptSlot* block : blocks)
+    ~FixedSlotPool() {
+        for (Node* block : blocks_) {
             delete[] block;
-    }
-
-    AcceptSlotPool(const AcceptSlotPool&) = delete;
-    AcceptSlotPool& operator=(const AcceptSlotPool&) = delete;
-};
-
-struct RecvSlot {
-    ReceiveOperation operation{};
-    RecvSlot* next = nullptr;
-};
-
-class ReceiveSlotPool {
-private:
-    std::vector<RecvSlot*> blocks;
-    RecvSlot* freeHead = nullptr;
-    static constexpr int CHUNK_SIZE = 10;
-    std::mutex PoolKey;
-
-    void AddChunk() {
-        RecvSlot* newChunk = new RecvSlot[CHUNK_SIZE];
-        blocks.push_back(newChunk);
-
-        for (int i = 0; i < CHUNK_SIZE; ++i) {
-            newChunk[i].next = freeHead;
-            freeHead = &newChunk[i];
         }
     }
 
-public:
-    ReceiveSlotPool() { AddChunk(); }
+    FixedSlotPool(const FixedSlotPool&) = delete;
+    FixedSlotPool& operator=(const FixedSlotPool&) = delete;
 
-    RecvSlot* Acquire() {
-        std::lock_guard<std::mutex> lock(PoolKey);
-
-        if (!freeHead) AddChunk();
-
-        RecvSlot* slot = freeHead;
-        freeHead = freeHead->next;
-        slot->next = nullptr;
-
-        return slot;
-    }
-
-    void Release(RecvSlot* slot) {
-        std::lock_guard<std::mutex> lock(PoolKey);
-        slot->next = freeHead;
-        freeHead = slot;
-    }
-
-    ~ReceiveSlotPool() {
-        for (RecvSlot* block : blocks)
-            delete[] block;
-    }
-
-    ReceiveSlotPool(const ReceiveSlotPool&) = delete;
-    ReceiveSlotPool& operator=(const ReceiveSlotPool&) = delete;
-};
-
-struct SendSlot {
-    SendOperation operation{};
-    SendSlot* next = nullptr;
-};
-
-class SendSlotPool {
-private:
-    std::vector<SendSlot*> blocks;
-    SendSlot* freeHead = nullptr;
-    static constexpr int CHUNK_SIZE = 10;
-    std::mutex PoolKey;
-
-    void AddChunk() {
-        SendSlot* newChunk = new SendSlot[CHUNK_SIZE];
-        blocks.push_back(newChunk);
-
-        for (int i = 0; i < CHUNK_SIZE; ++i) {
-            newChunk[i].next = freeHead;
-            freeHead = &newChunk[i];
+    Node* Acquire() {
+        std::lock_guard<std::mutex> lock(mtx_);
+        if (!free_head_) {
+            grow();
         }
+        Node* node = free_head_;
+        free_head_ = free_head_->next;
+        node->next = nullptr;
+        return node;
     }
 
-public:
-    SendSlotPool() { AddChunk(); }
-
-    SendSlot* Acquire() {
-        std::lock_guard<std::mutex> lock(PoolKey);
-
-        if (!freeHead) AddChunk();
-
-        SendSlot* slot = freeHead;
-        freeHead = freeHead->next;
-        slot->next = nullptr;
-
-        return slot;
+    void Release(Node* node) {
+        if (!node) return;
+        std::lock_guard<std::mutex> lock(mtx_);
+        node->next = free_head_;
+        free_head_ = node;
     }
-
-    void Release(SendSlot* slot) {
-        std::lock_guard<std::mutex> lock(PoolKey);
-        slot->next = freeHead;
-        freeHead = slot;
-    }
-
-    ~SendSlotPool() {
-        for (SendSlot* block : blocks)
-            delete[] block;
-    }
-
-    SendSlotPool(const SendSlotPool&) = delete;
-    SendSlotPool& operator=(const SendSlotPool&) = delete;
 };
+
+using AcceptSlot = FixedSlotPool<AcceptOperation>::Node;
+using RecvSlot = FixedSlotPool<ReceiveOperation>::Node;
+using SendSlot = FixedSlotPool<SendOperation>::Node;
+
+using AcceptSlotPool = FixedSlotPool<AcceptOperation>;
+using ReceiveSlotPool = FixedSlotPool<ReceiveOperation>;
+using SendSlotPool = FixedSlotPool<SendOperation>;
